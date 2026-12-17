@@ -55,6 +55,7 @@ int    swingLen       = input.int(5, "Swing pivot strength (bars each side)", mi
 float  stopAtr        = input.float(1.5, "Stop distance (x ATR)", minval = 0.1, step = 0.1, group = G_RSK, display = display.none)
 float  t1R            = input.float(1.5, "Target 1 (R multiple)", minval = 0.1, step = 0.1, group = G_RSK, display = display.none)
 float  t2R            = input.float(3.0, "Target 2 (R multiple)", minval = 0.1, step = 0.1, group = G_RSK, display = display.none)
+float  costBps        = input.float(10, "Cost per side (bps, fee + slippage)", minval = 0, step = 1, group = G_RSK, tooltip = "Charged on entry and on exit. The panel shows open P&L in R after both sides. 10 bps = 0.10%.", display = display.none)
 
 string packetMode     = input.string("Every bar close", "Send JSON packet", options = ["Every bar close", "Setups and trade updates", "Off"], group = G_AGT, tooltip = "Create ONE alert with condition 'Any alert() function call' and your webhook URL.", display = display.none)
 int    recentCount    = input.int(5, "Recent candles in packet", minval = 1, maxval = 10, group = G_AGT, display = display.none)
@@ -106,10 +107,12 @@ float pdh = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerg
 float pdl = request.security(syminfo.tickerid, "D", low[1], lookahead = barmerge.lookahead_on)
 
 // Higher-timeframe bias (no lookahead leak)
+// The HTF factor only counts when the HTF is strictly higher than the chart and has data.
 bool htfValid = timeframe.in_seconds(htfTf) > timeframe.in_seconds()
 [htfClose, htfEma] = request.security(syminfo.tickerid, htfTf, [close[1], ta.ema(close, htfEmaLen)[1]], lookahead = barmerge.lookahead_on)
-int htfBias = not htfValid ? 0 : htfClose > htfEma ? 1 : htfClose < htfEma ? -1 : 0
-string htfBiasStr = not htfValid ? "N/A" : htfBias == 1 ? "UP" : htfBias == -1 ? "DOWN" : "FLAT"
+bool htfReady = htfValid and not na(htfClose) and not na(htfEma)
+int htfBias = not htfReady ? 0 : htfClose > htfEma ? 1 : htfClose < htfEma ? -1 : 0
+string htfBiasStr = not htfReady ? "N/A" : htfBias == 1 ? "UP" : htfBias == -1 ? "DOWN" : "FLAT"
 
 // Trend description
 string stackStr = emaF > emaM and emaM > emaS ? "BULLISH" : emaF < emaM and emaM < emaS ? "BEARISH" : "MIXED"
@@ -139,11 +142,14 @@ int sMom = (rsiV < 50 ? (rsiV <= rsiOS ? 4 : 10) : 0) + (macdHist < 0 ? 5 : 0) +
 int lStr = (diPlus > diMinus ? 10 : 0) + (diPlus > diMinus and adxV >= adxTrend ? 10 : 0)
 int sStr = (diMinus > diPlus ? 10 : 0) + (diMinus > diPlus and adxV >= adxTrend ? 10 : 0)
 
-int lVol = bullBar and relVol >= 1.5 ? 20 : bullBar and relVol >= 1.0 ? 12 : bullBar ? 6 : 0
-int sVol = bearBar and relVol >= 1.5 ? 20 : bearBar and relVol >= 1.0 ? 12 : bearBar ? 6 : 0
+// No volume data (forex, some indices): relVol is na and the volume factor is 0 on both sides.
+bool hasVol = not na(relVol)
+int lVol = not hasVol ? 0 : bullBar and relVol >= 1.5 ? 20 : bullBar and relVol >= 1.0 ? 12 : bullBar ? 6 : 0
+int sVol = not hasVol ? 0 : bearBar and relVol >= 1.5 ? 20 : bearBar and relVol >= 1.0 ? 12 : bearBar ? 6 : 0
 
-int lHtf = htfBias == 1 ? 20 : htfBias == 0 ? 10 : 0
-int sHtf = htfBias == -1 ? 20 : htfBias == 0 ? 10 : 0
+// HTF not higher than the chart, or no HTF data yet: the HTF factor is 0 on both sides.
+int lHtf = not htfReady ? 0 : htfBias == 1 ? 20 : htfBias == 0 ? 10 : 0
+int sHtf = not htfReady ? 0 : htfBias == -1 ? 20 : htfBias == 0 ? 10 : 0
 
 int longScore  = lTrend + lMom + lStr + lVol + lHtf
 int shortScore = sTrend + sMom + sStr + sVol + sHtf
@@ -177,6 +183,14 @@ f_num(float x, string fmt) =>
 
 f_bool(bool b) =>
     b ? "true" : "false"
+
+// Escape a string for use inside a JSON string literal.
+f_esc(string s) =>
+    string e = str.replace_all(s, "\\", "\\\\")
+    e := str.replace_all(e, '"', '\\"')
+    e := str.replace_all(e, "\n", "\\n")
+    e := str.replace_all(e, "\t", "\\t")
+    e
 
 // Shape-based pattern for the current candle. Context (trend, location) is Astra's job.
 f_pattern(float a) =>
@@ -256,6 +270,7 @@ var string tSideStr  = "NONE"
 var string tStatus   = "NONE"
 var float  tEntry    = na
 var float  tStop     = na
+var float  tInitStop = na
 var float  tT1       = na
 var float  tT2       = na
 var int    tBar      = na
@@ -267,7 +282,8 @@ bool openedShort = false
 
 if barstate.isconfirmed
     string statusBefore = tStatus
-    // 1) Update the open trade with this bar's range (stop checked first: conservative)
+    // 1) Update the open trade with this bar's range (stop checked first: conservative).
+    //    Once target 1 is hit, the stop moves to the entry price (breakeven) from the next bar.
     if tSide != 0 and bar_index > tBar
         if tSide == 1
             if low <= tStop
@@ -278,6 +294,7 @@ if barstate.isconfirmed
                 tSide := 0
             else if high >= tT1 and tStatus == "ACTIVE"
                 tStatus := "TARGET_1_HIT"
+                tStop := tEntry
         else
             if high >= tStop
                 tStatus := tStatus == "TARGET_1_HIT" ? "STOPPED_AFTER_T1" : "STOPPED"
@@ -287,6 +304,7 @@ if barstate.isconfirmed
                 tSide := 0
             else if low <= tT1 and tStatus == "ACTIVE"
                 tStatus := "TARGET_1_HIT"
+                tStop := tEntry
     // 2) Open a new setup. A setup in the same direction as an open trade is ignored;
     //    an opposite setup replaces the open trade.
     if longSig and tSide != 1
@@ -295,7 +313,8 @@ if barstate.isconfirmed
         tSideStr := "LONG"
         tEntry := close
         tStop := close - stopAtr * atrV
-        float riskL = tEntry - tStop
+        tInitStop := tStop
+        float riskL = tEntry - tInitStop
         tT1 := tEntry + t1R * riskL
         tT2 := tEntry + t2R * riskL
         tBar := bar_index
@@ -308,7 +327,8 @@ if barstate.isconfirmed
         tSideStr := "SHORT"
         tEntry := close
         tStop := close + stopAtr * atrV
-        float riskS = tStop - tEntry
+        tInitStop := tStop
+        float riskS = tInitStop - tEntry
         tT1 := tEntry - t1R * riskS
         tT2 := tEntry - t2R * riskS
         tBar := bar_index
@@ -328,10 +348,10 @@ f_packet() =>
     string t  = str.format_time(time_close, "yyyy-MM-dd'T'HH:mm:ss'Z'", "UTC")
     string pk = '{"schema":"gpt-6.3-astra/v1"'
     pk += ',"event":"' + eventStr + '"'
-    pk += ',"symbol":"' + syminfo.prefix + ":" + syminfo.ticker + '"'
-    pk += ',"timeframe":"' + timeframe.period + '"'
+    pk += ',"symbol":"' + f_esc(syminfo.prefix + ":" + syminfo.ticker) + '"'
+    pk += ',"timeframe":"' + f_esc(timeframe.period) + '"'
     pk += ',"time":"' + t + '"'
-    pk += ',"state_code":"' + stateCode + '"'
+    pk += ',"state_code":"' + f_esc(stateCode) + '"'
     // Candle breakdown
     pk += ',"candle":{"open":' + f_num(open, fp) + ',"high":' + f_num(high, fp) + ',"low":' + f_num(low, fp) + ',"close":' + f_num(close, fp)
     pk += ',"volume":' + f_num(volume, "#.####") + ',"direction":"' + cDir + '"'
@@ -347,7 +367,7 @@ f_packet() =>
     // Context
     pk += ',"regime":"' + regime + '"'
     pk += ',"trend":{"ema_fast":' + f_num(emaF, fp) + ',"ema_mid":' + f_num(emaM, fp) + ',"ema_slow":' + f_num(emaS, fp)
-    pk += ',"stack":"' + stackStr + '","slow_slope":"' + slopeStr + '","htf":"' + htfTf + '","htf_bias":"' + htfBiasStr + '"}'
+    pk += ',"stack":"' + stackStr + '","slow_slope":"' + slopeStr + '","htf":"' + f_esc(htfTf) + '","htf_bias":"' + htfBiasStr + '"}'
     pk += ',"momentum":{"rsi":' + f_num(rsiV, "#.##") + ',"macd_hist":' + f_num(macdHist, "#.######") + ',"macd_hist_rising":' + f_bool(macdHist > macdHist[1]) + '}'
     pk += ',"strength":{"adx":' + f_num(adxV, "#.##") + ',"di_plus":' + f_num(diPlus, "#.##") + ',"di_minus":' + f_num(diMinus, "#.##") + '}'
     pk += ',"volatility":{"atr":' + f_num(atrV, fp) + ',"atr_percentile":' + f_num(atrPct, "#.#") + '}'
@@ -359,7 +379,7 @@ f_packet() =>
     pk += ',"long_factors":{"trend":' + str.tostring(lTrend) + ',"momentum":' + str.tostring(lMom) + ',"strength":' + str.tostring(lStr) + ',"volume":' + str.tostring(lVol) + ',"htf":' + str.tostring(lHtf) + '}'
     pk += ',"short_factors":{"trend":' + str.tostring(sTrend) + ',"momentum":' + str.tostring(sMom) + ',"strength":' + str.tostring(sStr) + ',"volume":' + str.tostring(sVol) + ',"htf":' + str.tostring(sHtf) + '}}'
     // Trade map
-    pk += ',"trade":{"side":"' + tSideStr + '","status":"' + tStatus + '","entry":' + f_num(tEntry, fp) + ',"stop":' + f_num(tStop, fp)
+    pk += ',"trade":{"side":"' + tSideStr + '","status":"' + tStatus + '","entry":' + f_num(tEntry, fp) + ',"stop":' + f_num(tStop, fp) + ',"initial_stop":' + f_num(tInitStop, fp)
     pk += ',"target_1":' + f_num(tT1, fp) + ',"target_2":' + f_num(tT2, fp) + ',"bars_since_entry":' + (na(tBar) ? "null" : str.tostring(bar_index - tBar)) + '}'
     pk += ',"last_setup":{"side":"' + lastSigSide + '","bars_ago":' + (na(lastSigBar) ? "null" : str.tostring(bar_index - lastSigBar)) + '}'
     pk += '}'
@@ -421,8 +441,8 @@ var line t1Line    = na
 
 if showTrade and barstate.isconfirmed
     if openedLong or openedShort
-        float rTop = tSide == 1 ? tEntry : tStop
-        float rBot = tSide == 1 ? tStop : tEntry
+        float rTop = tSide == 1 ? tEntry : tInitStop
+        float rBot = tSide == 1 ? tInitStop : tEntry
         float gTop = tSide == 1 ? tT2 : tEntry
         float gBot = tSide == 1 ? tEntry : tT2
         riskBox   := box.new(bar_index, rTop, bar_index + 1, rBot, border_color = color.new(C_BEAR, 55), bgcolor = color.new(C_BEAR, 84), text = "RISK 1R", text_color = color.new(C_BEAR, 20), text_size = size.tiny, text_halign = text.align_left, text_valign = text.align_center)
@@ -559,15 +579,20 @@ if showPanel and barstate.islast
     r += 1
 
     if tSide != 0
-        float riskU = tSide == 1 ? tEntry - tStop : tStop - tEntry
-        float rNow = riskU > 0 ? (tSide == 1 ? close - tEntry : tEntry - close) / riskU : na
+        // 1R is always the initial risk, even after the stop moves to breakeven.
+        float riskU = tSide == 1 ? tEntry - tInitStop : tInitStop - tEntry
+        float grossMove = tSide == 1 ? close - tEntry : tEntry - close
+        float costPx = (tEntry + close) * costBps / 10000.0
+        float rGross = riskU > 0 ? grossMove / riskU : na
+        float rNow = riskU > 0 ? (grossMove - costPx) / riskU : na
         f_row(r, "Entry", f_num(tEntry, fp), P_VAL)
         r += 1
-        f_row(r, "Stop", f_num(tStop, fp), C_BEAR)
+        f_row(r, "Stop", f_num(tStop, fp) + (tStatus == "TARGET_1_HIT" ? " · BE" : ""), C_BEAR)
         r += 1
         f_row(r, "Targets", f_num(tT1, fp) + "  /  " + f_num(tT2, fp), C_BULL)
         r += 1
-        f_row(r, "Open P&L", na(rNow) ? "n/a" : (rNow >= 0 ? "+" : "") + str.tostring(rNow, "0.00") + "R", na(rNow) ? P_KEY : rNow >= 0 ? C_BULL : C_BEAR)
+        string pnlTxt = na(rNow) ? "n/a" : (rNow >= 0 ? "+" : "") + str.tostring(rNow, "0.00") + "R net  ·  " + (rGross >= 0 ? "+" : "") + str.tostring(rGross, "0.00") + " gross"
+        f_row(r, "Open P&L", pnlTxt, na(rNow) ? P_KEY : rNow >= 0 ? C_BULL : C_BEAR)
         r += 1
     else if tSideStr != "NONE"
         f_row(r, "Last trade", f_title(tSideStr) + " · " + f_title(tStatus), P_KEY)

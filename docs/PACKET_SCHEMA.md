@@ -1,6 +1,6 @@
 # 数据包 schema：`gpt-6.3-astra/v1`
 
-每根收盘 K 发送一份包（或只在设置与成交更新时发送，取决于「发送 JSON 包」参数）。缺失值用 `null`。价格按品种最小变动单位取整。
+每根收盘 K 发送一份包（或只在设置与成交更新时发送，取决于「发送 JSON 包」参数）。缺失值用 `null`。价格按品种最小变动单位取整。字符串字段（品种名、周期、状态码）里的 `"`、`\`、换行与制表符都已按 JSON 转义。
 
 完整示例：[`examples/sample_packet.json`](../examples/sample_packet.json)
 
@@ -65,7 +65,7 @@
 | `stack` | enum | `BULLISH`（快 > 中 > 慢）、`BEARISH`、`MIXED` |
 | `slow_slope` | enum | `RISING`、`FALLING`、`FLAT` |
 | `htf` | string | 使用的更高周期 |
-| `htf_bias` | enum | `UP`、`DOWN`、`FLAT`、`N/A` |
+| `htf_bias` | enum | `UP`、`DOWN`、`FLAT`、`N/A`（所选 HTF 不高于当前图或尚无数据；此时 HTF 因子两边都是 0） |
 
 ## `momentum`、`strength`、`volatility`、`volume`
 
@@ -78,7 +78,7 @@
 | `strength.di_plus`、`strength.di_minus` | number | 方向指标 |
 | `volatility.atr` | number | ATR 14 |
 | `volatility.atr_percentile` | number | 近 100 根 ATR 排名，0 到 100 |
-| `volume.relative` | number 或 null | 成交量 / 20 均量 |
+| `volume.relative` | number 或 null | 成交量 / 20 均量；品种无成交量时为 null，量能因子两边都是 0 |
 
 ## `structure` 与 `levels`
 
@@ -106,7 +106,8 @@
 |---|---|---|
 | `trade.side` | enum | `LONG`、`SHORT`、`NONE`（最近跟踪单方向） |
 | `trade.status` | enum | `ACTIVE`、`TARGET_1_HIT`、`TARGET_2_HIT`、`STOPPED`、`STOPPED_AFTER_T1`、`NONE` |
-| `trade.entry`、`trade.stop`、`trade.target_1`、`trade.target_2` | number 或 null | 跟踪单价位 |
+| `trade.entry`、`trade.stop`、`trade.target_1`、`trade.target_2` | number 或 null | 跟踪单价位。`stop` 是当前止损：目标 1 命中后移到 `entry`（保本） |
+| `trade.initial_stop` | number 或 null | 开仓时的止损，不随保本移动；1R = \|entry − initial_stop\| |
 | `trade.bars_since_entry` | int 或 null | 开仓后已过多少根 |
 | `last_setup.side` | enum | `LONG`、`SHORT`、`NONE` |
 | `last_setup.bars_ago` | int 或 null | 距上次设置多少根 |

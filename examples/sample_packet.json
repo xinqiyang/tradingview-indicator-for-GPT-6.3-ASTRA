@@ -79,6 +79,7 @@
     "status": "ACTIVE",
     "entry": 104602.7,
     "stop": 103684.1,
+    "initial_stop": 103684.1,
     "target_1": 105980.6,
     "target_2": 107358.5,
     "bars_since_entry": 0

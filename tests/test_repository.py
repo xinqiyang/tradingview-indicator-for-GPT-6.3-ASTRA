@@ -120,6 +120,27 @@ class TestPineScript(unittest.TestCase):
         self.assertIn("bool longSig   = longCond and not shortCond and barstate.isconfirmed", self.src)
         self.assertIn("alert(packet, alert.freq_once_per_bar_close)", self.src)
 
+    def test_no_volume_scores_zero(self):
+        self.assertIn("bool hasVol = not na(relVol)", self.src)
+        self.assertRegex(self.src, r"int lVol = not hasVol \? 0 :")
+        self.assertRegex(self.src, r"int sVol = not hasVol \? 0 :")
+
+    def test_invalid_htf_scores_zero(self):
+        self.assertIn("bool htfValid = timeframe.in_seconds(htfTf) > timeframe.in_seconds()", self.src)
+        self.assertRegex(self.src, r"int lHtf = not htfReady \? 0 :")
+        self.assertRegex(self.src, r"int sHtf = not htfReady \? 0 :")
+
+    def test_stop_moves_to_breakeven_after_t1(self):
+        self.assertEqual(len(re.findall(r'tStatus := "TARGET_1_HIT"\n\s+tStop := tEntry', self.src)), 2)
+        self.assertEqual(self.src.count("tInitStop := tStop"), 2)
+        self.assertIn("float riskU = tSide == 1 ? tEntry - tInitStop : tInitStop - tEntry", self.src)
+        self.assertIn("costBps / 10000.0", self.src)
+
+    def test_packet_strings_are_escaped(self):
+        self.assertIn("f_esc(syminfo.prefix", self.src)
+        self.assertIn("f_esc(stateCode)", self.src)
+        self.assertIn("f_esc(timeframe.period)", self.src)
+
 
 class TestSamplePacket(unittest.TestCase):
     packet = json.loads(PACKET.read_text())
@@ -149,7 +170,9 @@ class TestSamplePacket(unittest.TestCase):
 
     def test_risk_map(self):
         t = self.packet["trade"]
-        risk = t["entry"] - t["stop"]
+        risk = t["entry"] - t["initial_stop"]
+        if t["status"] == "ACTIVE":
+            self.assertEqual(t["stop"], t["initial_stop"])
         self.assertAlmostEqual(risk, 1.5 * self.packet["volatility"]["atr"], places=1)
         self.assertAlmostEqual(t["target_1"], t["entry"] + 1.5 * risk, places=1)
         self.assertAlmostEqual(t["target_2"], t["entry"] + 3.0 * risk, places=1)
